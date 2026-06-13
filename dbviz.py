@@ -7,13 +7,21 @@ SQLite 数据库结构分析和 ER 图生成 CLI 工具
   python dbviz.py diff OLD.db NEW.db
   python dbviz.py doc DB.db -o docs.md
   python dbviz.py init-sample OUTPUT.db
+  python dbviz.py lineage DB.db table.column
+  python dbviz.py impact DB.db table [--column col --action delete|modify]
+  python dbviz.py audit DB.db [-o audit.md]
+  python dbviz.py reverse DB.db [-o schema.sql]
+  python dbviz.py migrate OLD.db NEW.db [--apply --target DB] [--rollback -o rollback.sql]
 """
 
 import sqlite3
 import sys
 import os
 import argparse
+import math
+import re
 from collections import defaultdict, OrderedDict
+from datetime import datetime
 
 
 # ============================================================================
@@ -1114,6 +1122,1011 @@ def cmd_init_sample(output_path):
     print(f'示例电商数据库已创建: {output_path}')
 
 
+def _build_fk_graph(schema):
+    forward = defaultdict(list)
+    reverse = defaultdict(list)
+    for fk in schema['foreign_keys']:
+        src_key = (fk['source_table'], fk['source_column'])
+        tgt_key = (fk['target_table'], fk['target_column'])
+        forward[src_key].append(tgt_key)
+        reverse[tgt_key].append(src_key)
+    return forward, reverse
+
+
+def cmd_lineage(db_path, column_spec):
+    with DBInspector(db_path) as insp:
+        schema = insp.get_full_schema()
+
+    parts = column_spec.split('.')
+    if len(parts) != 2:
+        print('错误: 列规格格式应为 table.column (如 users.id)', file=sys.stderr)
+        sys.exit(1)
+
+    tname, cname = parts
+    if tname not in schema['tables']:
+        print(f'错误: 表 "{tname}" 不存在', file=sys.stderr)
+        sys.exit(1)
+    col_names = [c['name'] for c in schema['tables'][tname]['columns']]
+    if cname not in col_names:
+        print(f'错误: 列 "{cname}" 在表 "{tname}" 中不存在', file=sys.stderr)
+        sys.exit(1)
+
+    forward, reverse = _build_fk_graph(schema)
+
+    print(f'═ 数据血缘分析: {tname}.{cname}')
+    print()
+
+    print('┌─ 反向依赖 (谁依赖此列):')
+    print('│  即哪些外键引用了此列')
+    visited = set()
+    chains = []
+    _trace_lineage(reverse, (tname, cname), [], visited, chains, 'reverse')
+    if chains:
+        for chain in chains:
+            parts_str = ' → '.join(f'{t}.{c}' for t, c in chain)
+            print(f'│  {parts_str}')
+    else:
+        print('│  (无反向依赖)')
+    print('└─')
+    print()
+
+    print('┌─ 正向依赖 (此列依赖谁):')
+    print('│  即此列通过外键引用了哪些列')
+    visited = set()
+    chains = []
+    _trace_lineage(forward, (tname, cname), [], visited, chains, 'forward')
+    if chains:
+        for chain in chains:
+            parts_str = ' → '.join(f'{t}.{c}' for t, c in chain)
+            print(f'│  {parts_str}')
+    else:
+        print('│  (无正向依赖)')
+    print('└─')
+    print()
+
+    all_related = set()
+    visited = set()
+    _collect_all_related(forward, reverse, (tname, cname), visited, all_related)
+    if all_related:
+        print('完整依赖链路汇总:')
+        for rel_key in sorted(all_related):
+            marker = ' ◄ 目标列' if rel_key == (tname, cname) else ''
+            print(f'  • {rel_key[0]}.{rel_key[1]}{marker}')
+
+
+def _trace_lineage(graph, start, path, visited, chains, direction):
+    current_path = path + [start]
+    if start not in graph or not graph[start]:
+        if len(current_path) > 1:
+            chains.append(current_path)
+        return
+
+    for target in graph[start]:
+        if target in visited:
+            if len(current_path) > 1:
+                chains.append(current_path)
+            continue
+        visited.add(target)
+        _trace_lineage(graph, target, current_path, visited, chains, direction)
+        visited.discard(target)
+
+    if len(current_path) > 1:
+        chains.append(current_path)
+
+
+def _collect_all_related(forward, reverse, start, visited, result):
+    if start in visited:
+        return
+    visited.add(start)
+    result.add(start)
+    for neighbor in forward.get(start, []):
+        _collect_all_related(forward, reverse, neighbor, visited, result)
+    for neighbor in reverse.get(start, []):
+        _collect_all_related(forward, reverse, neighbor, visited, result)
+
+
+# ============================================================================
+# 9. 影响分析 (impact)
+# ============================================================================
+
+def cmd_impact(db_path, table_name, column_name=None, action='delete'):
+    with DBInspector(db_path) as insp:
+        schema = insp.get_full_schema()
+
+    if table_name not in schema['tables']:
+        print(f'错误: 表 "{table_name}" 不存在', file=sys.stderr)
+        sys.exit(1)
+
+    print(f'═ 影响分析: {action.upper()} {table_name}' + (f'.{column_name}' if column_name else ''))
+    print()
+
+    if column_name:
+        _impact_column(schema, table_name, column_name, action)
+    else:
+        _impact_table(schema, table_name, action)
+
+    print()
+    print('━' * 60)
+    _print_safe_operation_order(schema, table_name, action)
+
+
+def _impact_table(schema, table_name, action):
+    forward, reverse = _build_fk_graph(schema)
+    affected = []
+    visited = set()
+    _bfs_collect(reverse, table_name, visited, affected)
+
+    print(f'操作: {action} 表 {table_name}')
+    print(f'直接影响: {len(affected) - 1} 张关联表')
+    print()
+
+    print('影响树:')
+    tree = _build_impact_tree(reverse, table_name)
+    _print_tree(tree, '', True)
+
+    print()
+    print('受影响的 FK 约束:')
+    for fk in schema['foreign_keys']:
+        if fk['target_table'] == table_name:
+            print(f'  • {fk["source_table"]}.{fk["source_column"]} → {fk["target_table"]}.{fk["target_column"]}'
+                  f' (ON DELETE: {fk.get("on_delete", "NO ACTION")})')
+        if fk['source_table'] == table_name:
+            print(f'  • {fk["source_table"]}.{fk["source_column"]} → {fk["target_table"]}.{fk["target_column"]}'
+                  f' (自身外键)')
+
+
+def _impact_column(schema, table_name, column_name, action):
+    forward, reverse = _build_fk_graph(schema)
+    col_key = (table_name, column_name)
+
+    directly_affected = reverse.get(col_key, [])
+    indirectly_affected = []
+    visited = set()
+    for dep in directly_affected:
+        _collect_reverse_deps(reverse, dep, visited, indirectly_affected)
+
+    print(f'操作: {action} 列 {table_name}.{column_name}')
+    print(f'直接影响: {len(directly_affected)} 个外键引用')
+    print()
+
+    if directly_affected:
+        print('直接引用此列的 FK:')
+        for dep in directly_affected:
+            print(f'  • {dep[0]}.{dep[1]}')
+    else:
+        print('无外键直接引用此列')
+
+    if indirectly_affected:
+        print()
+        print('间接影响 (通过 FK 链路传播):')
+        for dep in sorted(indirectly_affected):
+            print(f'  • {dep[0]}.{dep[1]}')
+
+    is_fk = col_key in forward
+    if is_fk:
+        print()
+        print(f'此列本身是外键列, 引用: ', end='')
+        targets = forward[col_key]
+        print(', '.join(f'{t[0]}.{t[1]}' for t in targets))
+        print(f'  删除/修改此列将导致外键约束失效')
+
+
+def _bfs_collect(graph, start_table, visited, result):
+    if start_table in visited:
+        return
+    visited.add(start_table)
+    result.append(start_table)
+    for fk in []:
+        pass
+    for key in list(graph.keys()):
+        if key[0] == start_table:
+            for dep in graph[key]:
+                dep_table = dep[0]
+                if dep_table not in visited:
+                    _bfs_collect(graph, dep_table, visited, result)
+
+
+def _collect_reverse_deps(reverse, start, visited, result):
+    if start in visited:
+        return
+    visited.add(start)
+    for dep in reverse.get(start, []):
+        result.append(dep)
+        _collect_reverse_deps(reverse, dep, visited, result)
+
+
+def _build_impact_tree(reverse, table_name):
+    children = defaultdict(list)
+    for key, deps in reverse.items():
+        for dep in deps:
+            if dep[0] != key[0]:
+                children[dep[0]].append(key[0])
+
+    if table_name not in children:
+        return {'name': table_name, 'children': []}
+
+    seen = set()
+
+    def build(tname):
+        if tname in seen:
+            return {'name': tname, 'children': []}
+        seen.add(tname)
+        child_names = children.get(tname, [])
+        return {'name': tname, 'children': [build(c) for c in child_names]}
+
+    return build(table_name)
+
+
+def _print_tree(node, prefix, is_last):
+    connector = '└── ' if is_last else '├── '
+    print(f'{prefix}{connector}{node["name"]}')
+    child_prefix = prefix + ('    ' if is_last else '│   ')
+    children = node.get('children', [])
+    for i, child in enumerate(children):
+        _print_tree(child, child_prefix, i == len(children) - 1)
+
+
+def _print_safe_operation_order(schema, table_name, action):
+    all_fks = schema['foreign_keys']
+    deps = defaultdict(set)
+    tables = set(schema['tables'].keys())
+
+    for fk in all_fks:
+        src = fk['source_table']
+        tgt = fk['target_table']
+        if src != tgt:
+            deps[src].add(tgt)
+
+    order = _topological_sort(tables, deps)
+
+    if action == 'delete':
+        print('建议的安全操作顺序 (先删子表, 再删父表):')
+        relevant = []
+        for t in reversed(order):
+            if t == table_name or _is_dependent(t, table_name, deps):
+                relevant.append(t)
+        for i, t in enumerate(relevant, 1):
+            marker = ' ◄ 目标表' if t == table_name else ''
+            print(f'  {i}. DELETE/DROP {t}{marker}')
+    else:
+        print('建议的安全操作顺序 (先改父表, 再改子表):')
+        relevant = []
+        for t in order:
+            if t == table_name or _is_dependent(t, table_name, deps):
+                relevant.append(t)
+        for i, t in enumerate(relevant, 1):
+            marker = ' ◄ 目标表' if t == table_name else ''
+            print(f'  {i}. MODIFY {t}{marker}')
+
+
+def _is_dependent(table, target, deps, visited=None):
+    if visited is None:
+        visited = set()
+    if table in visited:
+        return False
+    visited.add(table)
+    if table == target:
+        return True
+    for dep in deps.get(table, set()):
+        if _is_dependent(dep, target, deps, visited):
+            return True
+    return False
+
+
+def _topological_sort(tables, deps):
+    in_degree = defaultdict(int)
+    for t in tables:
+        in_degree[t] = 0
+    for t in tables:
+        for dep in deps.get(t, set()):
+            if dep in tables:
+                in_degree[t] += 1
+
+    queue = [t for t in tables if in_degree[t] == 0]
+    result = []
+    while queue:
+        queue.sort()
+        t = queue.pop(0)
+        result.append(t)
+        for other in tables:
+            if t in deps.get(other, set()):
+                in_degree[other] -= 1
+                if in_degree[other] == 0:
+                    queue.append(other)
+
+    remaining = [t for t in tables if t not in result]
+    result.extend(remaining)
+    return result
+
+
+# ============================================================================
+# 10. 数据质量审计 (audit)
+# ============================================================================
+
+def cmd_audit(db_path, output_path=None):
+    with DBInspector(db_path) as insp:
+        schema = insp.get_full_schema()
+        conn = insp.conn
+        cur = insp.cur
+
+    report_lines = []
+    report_lines.append('# 数据质量审计报告')
+    report_lines.append('')
+    report_lines.append(f'> 数据库: `{db_path}`')
+    report_lines.append(f'> 生成时间: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}')
+    report_lines.append('')
+
+    table_count = len(schema['tables'])
+
+    report_lines.append('## 审计概要')
+    report_lines.append('')
+    report_lines.append(f'- 数据库表数: {table_count}')
+    total_rows = sum(t['row_count'] for t in schema['tables'].values())
+    report_lines.append(f'- 总数据行数: {total_rows}')
+    report_lines.append(f'- 外键约束数: {len(schema["foreign_keys"])}')
+    report_lines.append('')
+
+    orphan_count, orphan_lines = _audit_orphan_records(cur, schema)
+    null_count, null_lines = _audit_null_ratio(cur, schema)
+    dup_count, dup_lines = _audit_duplicate_rows(cur, schema)
+    outlier_count, outlier_lines = _audit_outliers(cur, schema)
+    date_count, date_lines = _audit_date_formats(cur, schema)
+    total_issues = orphan_count + null_count + dup_count + outlier_count + date_count
+
+    report_lines.append(f'**发现问题总数: {total_issues}**')
+    report_lines.append('')
+    report_lines.append('| 检测项 | 问题数 |')
+    report_lines.append('|--------|--------|')
+    report_lines.append(f'| 孤儿记录 | {orphan_count} |')
+    report_lines.append(f'| NULL值比例过高 | {null_count} |')
+    report_lines.append(f'| 疑似重复行 | {dup_count} |')
+    report_lines.append(f'| 数值异常值 | {outlier_count} |')
+    report_lines.append(f'| 日期格式不统一 | {date_count} |')
+    report_lines.append('')
+
+    report_lines.append('---')
+    report_lines.append('')
+
+    report_lines.extend(orphan_lines)
+    report_lines.extend(null_lines)
+    report_lines.extend(dup_lines)
+    report_lines.extend(outlier_lines)
+    report_lines.extend(date_lines)
+
+    if total_issues == 0:
+        report_lines.append('## 结论')
+        report_lines.append('')
+        report_lines.append('✅ 未发现数据质量问题，数据整体状况良好。')
+    else:
+        report_lines.append('## 结论')
+        report_lines.append('')
+        report_lines.append(f'⚠️ 共发现 **{total_issues}** 个数据质量问题，建议尽快修复。')
+
+    report_content = '\n'.join(report_lines)
+
+    if output_path:
+        with open(output_path, 'w', encoding='utf-8') as f:
+            f.write(report_content)
+        print(f'审计报告已生成: {output_path}')
+    else:
+        print(report_content)
+
+
+def _audit_orphan_records(cur, schema):
+    lines = []
+    lines.append('## 1. 孤儿记录检测')
+    lines.append('')
+    lines.append('外键引用的目标行不存在的记录。')
+    lines.append('')
+
+    issue_count = 0
+    found = False
+    for fk in schema['foreign_keys']:
+        src_table = fk['source_table']
+        src_col = fk['source_column']
+        tgt_table = fk['target_table']
+        tgt_col = fk['target_column']
+
+        if src_table not in schema['tables'] or tgt_table not in schema['tables']:
+            continue
+
+        query = f'''
+            SELECT s.rowid, s."{src_col}"
+            FROM "{src_table}" s
+            LEFT JOIN "{tgt_table}" t ON s."{src_col}" = t."{tgt_col}"
+            WHERE s."{src_col}" IS NOT NULL AND t."{tgt_col}" IS NULL
+        '''
+        try:
+            cur.execute(query)
+            orphans = cur.fetchall()
+        except sqlite3.Error:
+            continue
+
+        if orphans:
+            found = True
+            issue_count += len(orphans)
+            lines.append(f'### {src_table}.{src_col} → {tgt_table}.{tgt_col}')
+            lines.append('')
+            lines.append(f'发现 **{len(orphans)}** 条孤儿记录')
+            lines.append('')
+            lines.append(f'| rowid | {src_col} |')
+            lines.append('|-------|----------|')
+            for row in orphans[:10]:
+                lines.append(f'| {row[0]} | {row[1]} |')
+            if len(orphans) > 10:
+                lines.append(f'| ... | _(还有 {len(orphans) - 10} 条)_ |')
+            lines.append('')
+
+    if not found:
+        lines.append('✅ 未发现孤儿记录。')
+        lines.append('')
+
+    return issue_count, lines
+
+
+def _audit_null_ratio(cur, schema):
+    lines = []
+    lines.append('## 2. NULL 值比例过高检测')
+    lines.append('')
+    lines.append('NULL 值超过 50% 的列。')
+    lines.append('')
+
+    issue_count = 0
+    found = False
+    for tname, tinfo in schema['tables'].items():
+        if tinfo['row_count'] == 0:
+            continue
+        for col in tinfo['columns']:
+            cname = col['name']
+            try:
+                cur.execute(f'SELECT COUNT(*) FROM "{tname}" WHERE "{cname}" IS NULL')
+                null_count = cur.fetchone()[0]
+            except sqlite3.Error:
+                continue
+
+            ratio = null_count / tinfo['row_count']
+            if ratio > 0.5:
+                found = True
+                issue_count += 1
+                pct = f'{ratio * 100:.1f}%'
+                lines.append(f'- **{tname}.{cname}**: {null_count}/{tinfo["row_count"]} 行为 NULL ({pct})')
+
+    if not found:
+        lines.append('✅ 未发现 NULL 值比例过高的列。')
+    lines.append('')
+
+    return issue_count, lines
+
+
+def _audit_duplicate_rows(cur, schema):
+    lines = []
+    lines.append('## 3. 疑似重复行检测')
+    lines.append('')
+    lines.append('所有非主键列值完全相同的行。')
+    lines.append('')
+
+    issue_count = 0
+    found = False
+    for tname, tinfo in schema['tables'].items():
+        pk_cols = [c['name'] for c in tinfo['columns'] if c['pk']]
+        non_pk_cols = [c['name'] for c in tinfo['columns'] if not c['pk']]
+
+        if not non_pk_cols or tinfo['row_count'] == 0:
+            continue
+
+        non_pk_str = ', '.join(f'"{c}"' for c in non_pk_cols)
+        try:
+            cur.execute(f'''
+                SELECT {non_pk_str}, COUNT(*) as cnt
+                FROM "{tname}"
+                GROUP BY {non_pk_str}
+                HAVING COUNT(*) > 1
+                ORDER BY cnt DESC
+                LIMIT 20
+            ''')
+            duplicates = cur.fetchall()
+        except sqlite3.Error:
+            continue
+
+        if duplicates:
+            found = True
+            total_dup_groups = len(duplicates)
+            total_dup_rows = sum(row[-1] for row in duplicates)
+            issue_count += total_dup_rows
+            lines.append(f'### {tname}')
+            lines.append('')
+            lines.append(f'发现 **{total_dup_groups}** 组重复, 涉及 **{total_dup_rows}** 行')
+            lines.append('')
+            header = '| ' + ' | '.join(non_pk_cols) + ' | 重复次数 |'
+            sep = '| ' + ' | '.join(['---'] * len(non_pk_cols)) + ' | --- |'
+            lines.append(header)
+            lines.append(sep)
+            for row in duplicates[:10]:
+                vals = [str(v) if v is not None else 'NULL' for v in row[:-1]]
+                lines.append('| ' + ' | '.join(vals) + f' | {row[-1]} |')
+            if total_dup_groups > 10:
+                lines.append(f'| ... | ... | _(还有 {total_dup_groups - 10} 组)_ |')
+            lines.append('')
+
+    if not found:
+        lines.append('✅ 未发现疑似重复行。')
+        lines.append('')
+
+    return issue_count, lines
+
+
+def _audit_outliers(cur, schema):
+    lines = []
+    lines.append('## 4. 数值异常值检测')
+    lines.append('')
+    lines.append('超过 3 倍标准差的数值。')
+    lines.append('')
+
+    issue_count = 0
+    found = False
+    numeric_types = {'INTEGER', 'INT', 'REAL', 'FLOAT', 'DOUBLE', 'NUMERIC', 'DECIMAL', 'NUMBER'}
+
+    for tname, tinfo in schema['tables'].items():
+        if tinfo['row_count'] < 3:
+            continue
+        for col in tinfo['columns']:
+            ctype = col['type'].upper().split('(')[0].strip()
+            if ctype not in numeric_types:
+                continue
+            cname = col['name']
+
+            try:
+                cur.execute(f'''
+                    SELECT AVG("{cname}"), AVG(("{cname}" - (SELECT AVG("{cname}") FROM "{tname}")) *
+                    ("{cname}" - (SELECT AVG("{cname}") FROM "{tname}")))
+                    FROM "{tname}" WHERE "{cname}" IS NOT NULL
+                ''')
+                row = cur.fetchone()
+                if row is None or row[0] is None:
+                    continue
+                mean_val = row[0]
+                variance = row[1]
+                if variance is None or variance <= 0:
+                    continue
+                std_dev = math.sqrt(variance)
+
+                lower = mean_val - 3 * std_dev
+                upper = mean_val + 3 * std_dev
+
+                cur.execute(f'''
+                    SELECT rowid, "{cname}" FROM "{tname}"
+                    WHERE "{cname}" IS NOT NULL
+                    AND ("{cname}" < ? OR "{cname}" > ?)
+                    ORDER BY ABS("{cname}" - ?) DESC
+                    LIMIT 10
+                ''', (lower, upper, mean_val))
+                outliers = cur.fetchall()
+            except sqlite3.Error:
+                continue
+
+            if outliers:
+                found = True
+                issue_count += len(outliers)
+                lines.append(f'### {tname}.{cname}')
+                lines.append('')
+                lines.append(f'- 均值: {mean_val:.4f}')
+                lines.append(f'- 标准差: {std_dev:.4f}')
+                lines.append(f'- 正常范围: [{lower:.4f}, {upper:.4f}]')
+                lines.append(f'- 异常值数量: **{len(outliers)}**')
+                lines.append('')
+                lines.append(f'| rowid | {cname} | 偏离程度 |')
+                lines.append('|-------|---------|----------|')
+                for row in outliers:
+                    deviation = abs(row[1] - mean_val) / std_dev if std_dev > 0 else 0
+                    lines.append(f'| {row[0]} | {row[1]} | {deviation:.1f}σ |')
+                lines.append('')
+
+    if not found:
+        lines.append('✅ 未发现数值异常值。')
+        lines.append('')
+
+    return issue_count, lines
+
+
+def _audit_date_formats(cur, schema):
+    lines = []
+    lines.append('## 5. 日期格式不统一检测')
+    lines.append('')
+    lines.append('同一列中混合了不同日期格式 (YYYY-MM-DD 与时间戳)。')
+    lines.append('')
+
+    issue_count = 0
+    date_pattern = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+    timestamp_pattern = re.compile(r'^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}')
+    date_like_names = {'created_at', 'updated_at', 'deleted_at', 'date', 'birthdate', 'start_date', 'end_date'}
+
+    found = False
+    for tname, tinfo in schema['tables'].items():
+        if tinfo['row_count'] == 0:
+            continue
+        for col in tinfo['columns']:
+            cname = col['name']
+            ctype = col['type'].upper()
+            is_date_type = 'DATE' in ctype or 'TIME' in ctype or cname.lower() in date_like_names
+            if not is_date_type:
+                continue
+
+            try:
+                cur.execute(f'''
+                    SELECT DISTINCT "{cname}" FROM "{tname}"
+                    WHERE "{cname}" IS NOT NULL
+                    LIMIT 200
+                ''')
+                values = [str(row[0]) for row in cur.fetchall()]
+            except sqlite3.Error:
+                continue
+
+            date_only = 0
+            timestamp = 0
+            other = 0
+            for v in values:
+                if date_pattern.match(v):
+                    date_only += 1
+                elif timestamp_pattern.match(v):
+                    timestamp += 1
+                else:
+                    other += 1
+
+            formats_found = []
+            if date_only > 0:
+                formats_found.append(f'YYYY-MM-DD ({date_only}条)')
+            if timestamp > 0:
+                formats_found.append(f'时间戳 ({timestamp}条)')
+            if other > 0:
+                formats_found.append(f'其他格式 ({other}条)')
+
+            if len(formats_found) > 1:
+                found = True
+                issue_count += 1
+                lines.append(f'### {tname}.{cname}')
+                lines.append('')
+                lines.append(f'混合格式: {", ".join(formats_found)}')
+                lines.append('')
+                lines.append('| 值示例 | 格式 |')
+                lines.append('|--------|------|')
+                sample_shown = 0
+                for v in values[:10]:
+                    if date_pattern.match(v):
+                        fmt = 'YYYY-MM-DD'
+                    elif timestamp_pattern.match(v):
+                        fmt = '时间戳'
+                    else:
+                        fmt = '其他'
+                    lines.append(f'| `{v}` | {fmt} |')
+                    sample_shown += 1
+                lines.append('')
+
+    if not found:
+        lines.append('✅ 未发现日期格式不统一问题。')
+        lines.append('')
+
+    return issue_count, lines
+
+
+# ============================================================================
+# 11. 逆向工程 DDL (reverse)
+# ============================================================================
+
+def cmd_reverse(db_path, output_path=None):
+    with DBInspector(db_path) as insp:
+        schema = insp.get_full_schema()
+        conn = insp.conn
+        cur = insp.cur
+
+        ddl_lines = []
+        ddl_lines.append(f'-- 逆向工程生成的 DDL')
+        ddl_lines.append(f'-- 数据库: {db_path}')
+        ddl_lines.append(f'-- 生成时间: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}')
+        ddl_lines.append(f'-- SQLite 数据库 DDL')
+        ddl_lines.append('')
+        ddl_lines.append('PRAGMA foreign_keys = OFF;')
+        ddl_lines.append('PRAGMA journal_mode = WAL;')
+        ddl_lines.append('')
+
+        cur.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )
+        table_sqls = {}
+        for row in cur.fetchall():
+            table_sqls[row[0]] = row[1]
+
+        topo_order = _topological_sort(
+            set(schema['tables'].keys()),
+            {t: {fk['target_table'] for fk in schema['foreign_keys'] if fk['source_table'] == t and fk['target_table'] != t}
+             for t in schema['tables']}
+        )
+
+        for tname in topo_order:
+            if tname not in schema['tables']:
+                continue
+            tinfo = schema['tables'][tname]
+
+            ddl_lines.append(f'-- 表: {tname} ({tinfo["comment"]})')
+            ddl_lines.append(f'DROP TABLE IF EXISTS "{tname}";')
+            ddl_lines.append('')
+
+            ddl = _generate_create_table_ddl(tname, tinfo, schema, cur)
+            ddl_lines.append(ddl)
+            ddl_lines.append('')
+
+        cur.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL ORDER BY name"
+        )
+        index_sqls = []
+        for row in cur.fetchall():
+            idx_name = row[0]
+            idx_sql = row[1]
+            if not idx_name.startswith('sqlite_autoindex_'):
+                index_sqls.append((idx_name, idx_sql))
+
+        if index_sqls:
+            ddl_lines.append('-- 索引')
+            ddl_lines.append('')
+            for idx_name, idx_sql in index_sqls:
+                ddl_lines.append(f'DROP INDEX IF EXISTS "{idx_name}";')
+                ddl_lines.append(idx_sql + ';')
+                ddl_lines.append('')
+
+        ddl_lines.append('PRAGMA foreign_keys = ON;')
+        ddl_lines.append('')
+
+    ddl_content = '\n'.join(ddl_lines)
+
+    if output_path:
+        with open(output_path, 'w', encoding='utf-8') as f:
+            f.write(ddl_content)
+        print(f'DDL 已导出: {output_path}')
+    else:
+        print(ddl_content)
+
+
+def _generate_create_table_ddl(tname, tinfo, schema, cur=None):
+    cols = tinfo['columns']
+    pk_cols = [c['name'] for c in cols if c['pk']]
+    fks = [fk for fk in schema['foreign_keys'] if fk['source_table'] == tname]
+
+    col_defs = []
+    for c in cols:
+        parts = [f'"{c["name"]}"', c['type']]
+        if c['pk'] and len(pk_cols) == 1:
+            if c['type'].upper() == 'INTEGER':
+                parts.append('PRIMARY KEY AUTOINCREMENT')
+            else:
+                parts.append('PRIMARY KEY')
+        if c['notnull'] and not (c['pk'] and len(pk_cols) == 1):
+            parts.append('NOT NULL')
+        if c['default'] is not None:
+            parts.append(f'DEFAULT {c["default"]}')
+        col_defs.append('    ' + ' '.join(parts))
+
+    if len(pk_cols) > 1:
+        pk_str = ', '.join(f'"{c}"' for c in pk_cols)
+        col_defs.append(f'    PRIMARY KEY ({pk_str})')
+
+    for fk in fks:
+        fk_id = fk.get('id', 0)
+        src_col = fk['source_column']
+        tgt_table = fk['target_table']
+        tgt_col = fk['target_column']
+        fk_clause = f'    FOREIGN KEY ("{src_col}") REFERENCES "{tgt_table}" ("{tgt_col}")'
+        on_delete = fk.get('on_delete', 'NO ACTION')
+        on_update = fk.get('on_update', 'NO ACTION')
+        if on_delete and on_delete != 'NO ACTION':
+            fk_clause += f' ON DELETE {on_delete}'
+        if on_update and on_update != 'NO ACTION':
+            fk_clause += f' ON UPDATE {on_update}'
+        col_defs.append(fk_clause)
+
+    unique_constraints = defaultdict(list)
+    for idx in tinfo['indexes']:
+        if idx['unique'] and not idx['name'].startswith('sqlite_autoindex_'):
+            for col_name in idx['columns']:
+                unique_constraints[idx['name']].append(col_name)
+
+    for idx_name, idx_cols in unique_constraints.items():
+        cols_str = ', '.join(f'"{c}"' for c in idx_cols)
+        col_defs.append(f'    UNIQUE ({cols_str})')
+
+    check_constraints = _extract_check_constraints(tname, cur)
+    for chk in check_constraints:
+        col_defs.append(f'    CHECK({chk})')
+
+    body = ',\n'.join(col_defs)
+    return f'CREATE TABLE "{tname}" (\n{body}\n);'
+
+
+def _extract_check_constraints(tname, cur):
+    checks = []
+    if cur is None:
+        return checks
+    try:
+        cur.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (tname,))
+        row = cur.fetchone()
+        if row and row[0]:
+            sql = row[0]
+            i = 0
+            upper_sql = sql.upper()
+            while i < len(sql):
+                idx = upper_sql.find('CHECK', i)
+                if idx == -1:
+                    break
+                paren_start = sql.find('(', idx)
+                if paren_start == -1:
+                    break
+                depth = 0
+                buf = []
+                for j in range(paren_start, len(sql)):
+                    if sql[j] == '(':
+                        depth += 1
+                    elif sql[j] == ')':
+                        depth -= 1
+                    if depth > 0 and j > paren_start:
+                        buf.append(sql[j])
+                    if depth == 0:
+                        break
+                if buf:
+                    checks.append(''.join(buf))
+                i = idx + 5
+    except sqlite3.Error:
+        pass
+    return checks
+
+
+# ============================================================================
+# 12. 增强迁移 (migrate)
+# ============================================================================
+
+def cmd_migrate(old_path, new_path, apply_mode=False, target_db=None, rollback_mode=False, rollback_output=None):
+    with DBInspector(old_path) as insp_old:
+        old_schema = insp_old.get_full_schema()
+    with DBInspector(new_path) as insp_new:
+        new_schema = insp_new.get_full_schema()
+
+    diff = _compute_diff(old_schema, new_schema)
+    _print_diff(diff)
+
+    migration = _generate_migration(diff)
+
+    if rollback_mode:
+        rollback_script = _generate_rollback(diff, old_schema, new_schema)
+        if rollback_output:
+            with open(rollback_output, 'w', encoding='utf-8') as f:
+                f.write(rollback_script)
+            print(f'\n回滚脚本已导出: {rollback_output}')
+        else:
+            print('\n' + '═' * 60)
+            print('回滚脚本 (逆操作 DDL):')
+            print('─' * 60)
+            print(rollback_script)
+        return
+
+    if migration:
+        print('\n' + '═' * 60)
+        print('迁移脚本 (DDL):')
+        print('─' * 60)
+        print(migration)
+
+    if apply_mode:
+        if not target_db:
+            target_db = old_path
+
+        print('\n' + '═' * 60)
+        print(f'⚠️  即将在以下数据库上执行迁移: {target_db}')
+        print('影响预览:')
+
+        preview = _migration_preview(diff)
+        for line in preview:
+            print(f'  {line}')
+
+        print()
+        confirm = input('确认执行? (yes/no): ').strip().lower()
+        if confirm != 'yes':
+            print('已取消迁移。')
+            return
+
+        _apply_migration(target_db, migration)
+        print(f'\n✅ 迁移已应用到: {target_db}')
+
+
+def _generate_rollback(diff, old_schema, new_schema):
+    lines = []
+
+    for t in diff['tables_added']:
+        lines.append(f'DROP TABLE IF EXISTS "{t}";')
+
+    for t in diff['tables_removed']:
+        if t in old_schema['tables']:
+            tinfo = old_schema['tables'][t]
+            ddl = _generate_create_table_ddl(t, tinfo, old_schema)
+            lines.append(ddl)
+
+    for tname, cols in sorted(diff['columns_added'].items()):
+        for c in cols:
+            lines.append(f'ALTER TABLE "{tname}" DROP COLUMN "{c["name"]}";')
+
+    for tname, cols in sorted(diff['columns_removed'].items()):
+        for c in cols:
+            definition = f'{c["name"]} {c["type"]}'
+            if c['notnull']:
+                definition += ' NOT NULL'
+            if c['default'] is not None:
+                definition += f' DEFAULT {c["default"]}'
+            lines.append(f'ALTER TABLE "{tname}" ADD COLUMN {definition};')
+
+    for tname, modifications in sorted(diff['columns_modified'].items()):
+        for cname, changes in modifications:
+            lines.append(
+                f'-- 回滚列修改: {tname}.{cname} ({", ".join(changes)})'
+            )
+            lines.append(
+                f'-- SQLite 不支持直接修改列, 需要重建表恢复'
+            )
+
+    for tname, idxs in sorted(diff['indexes_added'].items()):
+        for i in idxs:
+            lines.append(f'DROP INDEX IF EXISTS "{i["name"]}";')
+
+    for tname, idxs in sorted(diff['indexes_removed'].items()):
+        for i in idxs:
+            unique = 'UNIQUE ' if i['unique'] else ''
+            cols = ', '.join(f'"{c}"' for c in i['columns'])
+            lines.append(f'CREATE {unique}INDEX "{i["name"]}" ON "{tname}" ({cols});')
+
+    return '\n'.join(lines)
+
+
+def _migration_preview(diff):
+    preview = []
+
+    if diff['tables_removed']:
+        preview.append(f'⚠ 将删除 {len(diff["tables_removed"])} 张表: {", ".join(diff["tables_removed"])}')
+
+    total_cols_added = sum(len(v) for v in diff['columns_added'].values())
+    total_cols_removed = sum(len(v) for v in diff['columns_removed'].values())
+    total_cols_modified = sum(len(v) for v in diff['columns_modified'].values())
+
+    if total_cols_added:
+        preview.append(f'+ 新增 {total_cols_added} 列')
+    if total_cols_removed:
+        preview.append(f'- 删除 {total_cols_removed} 列')
+    if total_cols_modified:
+        preview.append(f'~ 修改 {total_cols_modified} 列')
+
+    total_idx_added = sum(len(v) for v in diff['indexes_added'].values())
+    total_idx_removed = sum(len(v) for v in diff['indexes_removed'].values())
+    if total_idx_added:
+        preview.append(f'+ 新增 {total_idx_added} 个索引')
+    if total_idx_removed:
+        preview.append(f'- 删除 {total_idx_removed} 个索引')
+
+    if not preview:
+        preview.append('无变更')
+
+    return preview
+
+
+def _apply_migration(target_db, migration):
+    if not migration.strip():
+        return
+
+    conn = sqlite3.connect(target_db)
+    cur = conn.cursor()
+    try:
+        cur.executescript(migration)
+        conn.commit()
+    except sqlite3.Error as e:
+        conn.rollback()
+        print(f'迁移执行失败，已回滚: {e}', file=sys.stderr)
+        raise
+    finally:
+        conn.close()
+
+
 # ============================================================================
 # CLI 入口
 # ============================================================================
@@ -1130,6 +2143,14 @@ def main():
   python dbviz.py er sample.db --dot output.dot
   python dbviz.py diff old.db new.db
   python dbviz.py doc sample.db -o docs.md
+  python dbviz.py lineage sample.db users.id
+  python dbviz.py impact sample.db users
+  python dbviz.py impact sample.db users --column id --action modify
+  python dbviz.py audit sample.db -o audit.md
+  python dbviz.py reverse sample.db -o schema.sql
+  python dbviz.py migrate old.db new.db
+  python dbviz.py migrate old.db new.db --apply --target target.db
+  python dbviz.py migrate old.db new.db --rollback -o rollback.sql
         '''
     )
     sub = parser.add_subparsers(dest='command', help='可用命令')
@@ -1153,6 +2174,36 @@ def main():
     p_init = sub.add_parser('init-sample', help='生成示例电商数据库')
     p_init.add_argument('output', help='输出数据库文件路径')
 
+    p_lineage = sub.add_parser('lineage', help='数据血缘分析: 追踪列的依赖链路')
+    p_lineage.add_argument('db', help='数据库文件路径')
+    p_lineage.add_argument('column', help='列规格 (格式: table.column, 如 users.id)')
+
+    p_impact = sub.add_parser('impact', help='影响分析: 分析删除/修改表的级联影响')
+    p_impact.add_argument('db', help='数据库文件路径')
+    p_impact.add_argument('table', help='表名')
+    p_impact.add_argument('--column', help='列名 (可选, 指定时分析列级影响)', default=None)
+    p_impact.add_argument('--action', choices=['delete', 'modify'], default='delete',
+                          help='分析的操作类型 (delete/modify)')
+
+    p_audit = sub.add_parser('audit', help='数据质量审计: 扫描数据质量问题')
+    p_audit.add_argument('db', help='数据库文件路径')
+    p_audit.add_argument('-o', '--output', help='输出 Markdown 审计报告文件 (不指定则输出到终端)', default=None)
+
+    p_reverse = sub.add_parser('reverse', help='逆向工程: 从数据库生成完整 DDL')
+    p_reverse.add_argument('db', help='数据库文件路径')
+    p_reverse.add_argument('-o', '--output', help='输出 SQL 文件路径 (不指定则输出到终端)', default=None)
+
+    p_migrate = sub.add_parser('migrate', help='数据库迁移: 对比并迁移数据库结构')
+    p_migrate.add_argument('old_db', help='源数据库文件 (旧版)')
+    p_migrate.add_argument('new_db', help='目标结构数据库文件 (新版)')
+    p_migrate.add_argument('--apply', action='store_true',
+                           help='直接执行迁移脚本到目标数据库')
+    p_migrate.add_argument('--target', help='执行迁移的目标数据库路径 (默认为 old_db)',
+                           default=None)
+    p_migrate.add_argument('--rollback', action='store_true',
+                           help='生成回滚脚本 (逆操作)')
+    p_migrate.add_argument('-o', '--output', help='回滚脚本输出文件路径', default=None)
+
     args = parser.parse_args()
 
     if not args.command:
@@ -1170,6 +2221,20 @@ def main():
             cmd_doc(args.db, args.output, args.template)
         elif args.command == 'init-sample':
             cmd_init_sample(args.output)
+        elif args.command == 'lineage':
+            cmd_lineage(args.db, args.column)
+        elif args.command == 'impact':
+            cmd_impact(args.db, args.table, args.column, args.action)
+        elif args.command == 'audit':
+            cmd_audit(args.db, args.output)
+        elif args.command == 'reverse':
+            cmd_reverse(args.db, args.output)
+        elif args.command == 'migrate':
+            cmd_migrate(args.old_db, args.new_db,
+                        apply_mode=args.apply,
+                        target_db=args.target,
+                        rollback_mode=args.rollback,
+                        rollback_output=args.output)
     except FileNotFoundError as e:
         print(f'错误: {e}', file=sys.stderr)
         sys.exit(1)
