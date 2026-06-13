@@ -1,0 +1,24 @@
+digraph ER {
+  rankdir=LR;
+  node [shape=record, fontname="Monospace"];
+  edge [fontname="Monospace"];
+
+  "categories" [label="<f0> categories | <f1> 🔑 id\l<f1t> [INTEGER] | <f2> name\l<f2t> [TEXT] | <f3> description\l<f3t> [TEXT] | <f4> created_at\l<f4t> [TIMESTAMP] | <f5> updated_at\l<f5t> [TIMESTAMP]"];
+
+  "order_items" [label="<f0> order_items | <f1> 🔑 order_id\l<f1t> [INTEGER] | <f2> 🔑 product_id\l<f2t> [INTEGER] | <f3> quantity\l<f3t> [INTEGER] | <f4> unit_price\l<f4t> [REAL] | <f5> subtotal\l<f5t> [REAL]"];
+
+  "orders" [label="<f0> orders | <f1> 🔑 id\l<f1t> [INTEGER] | <f2> 🔗 user_id\l<f2t> [INTEGER] | <f3> total\l<f3t> [REAL] | <f4> status\l<f4t> [TEXT] | <f5> address\l<f5t> [TEXT] | <f6> created_at\l<f6t> [TIMESTAMP] | <f7> updated_at\l<f7t> [TIMESTAMP]"];
+
+  "products" [label="<f0> products | <f1> 🔑 id\l<f1t> [INTEGER] | <f2> name\l<f2t> [TEXT] | <f3> sku\l<f3t> [TEXT] | <f4> description\l<f4t> [TEXT] | <f5> price\l<f5t> [REAL] | <f6> stock\l<f6t> [INTEGER] | <f7> image\l<f7t> [TEXT] | <f8> 🔗 category_id\l<f8t> [INTEGER] | <f9> created_at\l<f9t> [TIMESTAMP] | <f10> updated_at\l<f10t> [TIMESTAMP]"];
+
+  "reviews" [label="<f0> reviews | <f1> 🔑 id\l<f1t> [INTEGER] | <f2> 🔗 user_id\l<f2t> [INTEGER] | <f3> 🔗 product_id\l<f3t> [INTEGER] | <f4> rating\l<f4t> [INTEGER] | <f5> title\l<f5t> [TEXT] | <f6> content\l<f6t> [TEXT] | <f7> created_at\l<f7t> [TIMESTAMP]"];
+
+  "users" [label="<f0> users | <f1> 🔑 id\l<f1t> [INTEGER] | <f2> username\l<f2t> [TEXT] | <f3> email\l<f3t> [TEXT] | <f4> password\l<f4t> [TEXT] | <f5> phone\l<f5t> [TEXT] | <f6> address\l<f6t> [TEXT] | <f7> avatar\l<f7t> [TEXT] | <f8> role\l<f8t> [TEXT] | <f9> is_active\l<f9t> [INTEGER] | <f10> created_at\l<f10t> [TIMESTAMP] | <f11> updated_at\l<f11t> [TIMESTAMP]"];
+
+  "order_items":f2 -> "products":f1 [label="N:M\nproduct_id → id", arrowhead=crow, arrowtail=crow, dir=both];
+  "order_items":f1 -> "orders":f1 [label="N:M\norder_id → id", arrowhead=crow, arrowtail=crow, dir=both];
+  "orders":f2 -> "users":f1 [label="1:N\nuser_id → id", arrowhead=crow, arrowtail=tee, dir=both];
+  "products":f8 -> "categories":f1 [label="1:N\ncategory_id → id", arrowhead=crow, arrowtail=tee, dir=both];
+  "reviews":f3 -> "products":f1 [label="1:N\nproduct_id → id", arrowhead=crow, arrowtail=tee, dir=both];
+  "reviews":f2 -> "users":f1 [label="1:N\nuser_id → id", arrowhead=crow, arrowtail=tee, dir=both];
+}
